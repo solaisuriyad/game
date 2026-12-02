@@ -131,6 +131,12 @@ export class World3DRenderer {
     this._lastMx = null;  // last mouse position (for Minecraft-style delta look)
     this._lastMy = null;
     this._clouds = null;
+    // Optional Blender/.glb player character (see src/world/CharacterModel.js).
+    // Stays null unless assets/character.glb exists — then it replaces the
+    // procedural low-poly figure. Never fatal: failures fall back silently.
+    this.playerModel = null;
+    this._modelTried = false;
+    this._modelClock = 0;
     // smoothed camera yaw/pitch: the CAMERA lags slightly behind lookYaw so the
     // player's turn is VISIBLE (the body rotates a little before the camera
     // swings behind). lookYaw/lookPitch stay the player's true facing.
@@ -994,7 +1000,17 @@ export class World3DRenderer {
       // (rotation.z), so the two don't fight each other.
       const g = new THREE.Group();
       const pose = new THREE.Group();
-      pose.add(fig);
+      // A loaded .glb model replaces the low-poly figure. There is only ever one
+      // player, so the model is attached directly (no skinned-mesh cloning).
+      const model = this.playerModel;
+      if (model) {
+        if (model.root.parent) model.root.parent.remove(model.root);
+        model.root.position.set(0, 0, 0);
+        model.root.rotation.set(0, 0, 0);
+        pose.add(model.root);
+      } else {
+        pose.add(fig);
+      }
       g.add(pose);
       // soft shadow on the ground under the player (stays on the floor even while
       // flying — its local Y is pushed down by the flight altitude each frame)
@@ -1007,8 +1023,11 @@ export class World3DRenderer {
       g.add(shadow);
       g.userData.pose = pose;
       g.userData.shadow = shadow;
-      g.userData.walk = fig.userData.walk;
-      g.userData.idle = fig.userData.idle;
+      // procedural limb swing only when we are actually drawing the low-poly figure
+      if (!model) {
+        g.userData.walk = fig.userData.walk;
+        g.userData.idle = fig.userData.idle;
+      }
       return g;
     } else if (kind === 'slime') {
       const b = new THREE.Mesh(new THREE.SphereGeometry(9, 12, 9), mat);
@@ -1193,25 +1212,33 @@ export class World3DRenderer {
       if (e.isPlayer) {
         const flying = !!e.flying;
         const pose = entry.group.userData.pose;
+        // If the Blender model ships its own fly/roll/bend action, let that action
+        // do the pose work instead of also tilting the whole body procedurally.
+        const pm = this.playerModel;
+        const clipFly = !!(pm && pm.hasClip('fly'));
+        const clipRoll = !!(pm && pm.hasClip('roll'));
+        const clipBend = !!(pm && pm.hasClip('bend'));
+        // keep the skeleton in sync with the movement state
+        this._drivePlayerAnim(e, this._frameDt || 1 / 60);
         if (pose) {
           // flying: horizontal, jump: up, roll: spin, bend: crouch
           let targetZ = 0;
-          if (flying) targetZ = -Math.PI / 2 + this.lookPitch * 0.5;
-          if (e.isRolling) targetZ += Math.PI * 1.5 * (1 - e.rollTimer / 0.45);
-          if (e.isBending) targetZ += 0.3;
+          if (flying && !clipFly) targetZ = -Math.PI / 2 + this.lookPitch * 0.5;
+          if (e.isRolling && !clipRoll) targetZ += Math.PI * 1.5 * (1 - e.rollTimer / 0.45);
+          if (e.isBending && !clipBend) targetZ += 0.3;
           pose.rotation.z += (targetZ - pose.rotation.z) * 0.3;
 
           // jump / roll vertical bob
           let targetY = 0;
           if (e.isJumping) targetY = e.jumpHeight * 0.8;
-          if (e.isRolling) targetY = Math.sin((1 - e.rollTimer / 0.45) * Math.PI) * 6;
-          if (e.isBending) targetY = -4;
+          if (e.isRolling && !clipRoll) targetY = Math.sin((1 - e.rollTimer / 0.45) * Math.PI) * 6;
+          if (e.isBending && !clipBend) targetY = -4;
           pose.position.y += (targetY - pose.position.y) * 0.35;
 
           // bend scale
           let targetSy = 1;
-          if (e.isBending) targetSy = 0.6;
-          if (e.isRolling) targetSy = 0.8;
+          if (e.isBending && !clipBend) targetSy = 0.6;
+          if (e.isRolling && !clipRoll) targetSy = 0.8;
           pose.scale.y += (targetSy - pose.scale.y) * 0.35;
         }
         const shadow = entry.group.userData.shadow;
@@ -1740,7 +1767,54 @@ export class World3DRenderer {
     } catch (e) {}
   }
 
+  // ---------------------------------------------------------------------
+  // Optional Blender / .glb player character
+  // ---------------------------------------------------------------------
+  // Try to load assets/character.glb once. If it is not there we simply keep
+  // drawing the procedural low-poly figure — this must never throw.
+  _ensurePlayerModel() {
+    if (this._modelTried) return;
+    this._modelTried = true;
+    import('./CharacterModel.js')
+      .then((m) => m.loadCharacterModel())
+      .then((model) => {
+        if (!model) return; // no file / bad file → procedural figure stays
+        this.playerModel = model;
+        // drop the cached procedural player so it rebuilds around the model
+        const entry = this._meshCache && this._meshCache.get('player');
+        if (entry) {
+          this._meshCache.delete('player');
+          if (entry.group && entry.group.parent) entry.group.parent.remove(entry.group);
+          for (const key of ['walk', 'idle']) {
+            if (entry.group && entry.group.userData) entry.group.userData[key] = null;
+          }
+        }
+      })
+      .catch((e) => console.warn('[character] load failed -', e && e.message ? e.message : e));
+  }
+
+  // Pick the Blender action that matches the player's current movement state and
+  // advance the skeleton. Falls back through CharacterModel's own fallbacks, so a
+  // model with only idle+walk still animates sensibly.
+  _drivePlayerAnim(e, dt) {
+    const model = this.playerModel;
+    if (!model || !model.mixer) return;
+    let state = 'idle';
+    if (e.isRolling) state = 'roll';
+    else if (e.flying) state = 'fly';
+    else if (e.isJumping && !e.moving) state = 'jump';
+    else if (e.isBending) state = 'bend';
+    else if (e.moving) state = e.sprinting ? 'run' : 'walk';
+    model.play(state);
+    model.update(dt);
+  }
+
   render() {
+    this._ensurePlayerModel();
+    // frame delta for the character animation mixer
+    const nowS = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
+    this._frameDt = this._lastFrameT ? Math.min(0.1, Math.max(0, nowS - this._lastFrameT)) : 1 / 60;
+    this._lastFrameT = nowS;
     this.sync();
     if (!this.renderer) this.ensureRenderer();
     this.renderer.render(this.scene, this.camera);
